@@ -1,0 +1,8 @@
+- insert:
+    - id: dsh-audio-input
+      name: '@local/dsh-audio-input'
+      config:
+        providers:
+          - openai
+        models:
+          - gpt-6.3-astra

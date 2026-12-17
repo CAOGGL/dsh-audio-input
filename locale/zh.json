@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "GPT-6.3 Astra 音频输入与精度",
+    "description": "把音频附件作为原生音频加入 GPT-6.3 Astra 的上下文，支持 listen_audio、clear_audio 与可调的听音精度。",
+    "detail": "docs/DETAIL.md"
+  }
+}

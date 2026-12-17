@@ -1,0 +1,7 @@
+node_modules/
+*.tgz
+*.log
+.DS_Store
+
+# Internal validation log: may contain local session identifiers and is never published.
+docs/VERIFICATION.md
