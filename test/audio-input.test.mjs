@@ -15,6 +15,7 @@ import {
   parseDshFileHandle,
   parseAudioClearMarker,
   resolvePrecision,
+  supportsNativeAudioModel,
   toolAudioSource,
   tokenizeAudioHandles,
   verifyAttachmentPath,
@@ -435,7 +436,7 @@ test('the model wrapper forwards cleared notices even when no audio remains to e
         captured = { model, context, options }
         return 'stream-result'
       },
-    }, { providers: ['openai'], models: ['gpt-6.3-astra'] }, async () => {
+    }, {}, async () => {
       throw new Error('cleared audio must not be resolved')
     }, actual.env)
     const context = {
@@ -453,5 +454,30 @@ test('the model wrapper forwards cleared notices even when no audio remains to e
     assert.notEqual(captured.context, context)
     assert.match(captured.context.messages[0].content[0].text, /was cleared from the active listening context/)
     assert.equal(captured.options.onPayload, undefined, 'no audio encoding hook is installed when nothing remains')
+  })
+})
+
+test('any Responses-format model matches by capability format, not by hardcoded provider or model ID', () => {
+  assert.equal(supportsNativeAudioModel({ id: 'future-audio-model', provider: 'another-provider', api: 'openai-responses' }), true)
+  assert.equal(supportsNativeAudioModel({ id: 'gpt-6.3-astra', provider: 'openai', api: 'openai-responses' }), true)
+  assert.equal(supportsNativeAudioModel({ id: 'gpt-6.3-astra', provider: 'openai', api: 'openai-completions' }), false)
+  assert.equal(supportsNativeAudioModel({ id: 'text-only', provider: 'openai', api: 'openai-responses' }), true, 'capability itself is enforced by the provider; the route only selects the wire format')
+  assert.equal(supportsNativeAudioModel(undefined), false)
+  return fixture(makeWav({ seconds: 0.1 }), 'voice.wav').then(async (actual) => {
+    const calls = []
+    const wrapped = wrapModels({
+      streamSimple(model, context, options) {
+        calls.push({ model, context, options })
+        return 'ok'
+      },
+    }, { providers: ['openai'], models: ['gpt-6.3-astra'] }, async () => {
+      throw new Error('onPayload is only installed here, not invoked')
+    }, actual.env)
+    const context = { messages: [{ role: 'user', content: [{ type: 'text', text: actual.handleText }] }] }
+    wrapped.streamSimple({ id: 'future-audio-model', provider: 'another-provider', api: 'openai-responses' }, context, {})
+    assert.equal(typeof calls[0].options.onPayload, 'function', 'legacy config provider/model pins do not block another Responses model')
+    wrapped.streamSimple({ id: 'chat-only', provider: 'another-provider', api: 'openai-completions' }, context, {})
+    assert.equal(calls[1].context, context)
+    assert.equal(calls[1].options.onPayload, undefined, 'non-Responses APIs pass through untouched')
   })
 })

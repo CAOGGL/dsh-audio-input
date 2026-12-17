@@ -12,7 +12,7 @@ window.__ModuleLoader__.load({
     const COPY = {
       en: {
         title: 'Audio precision',
-        description: 'Choose how much detail the plugin keeps when converting audio for GPT-6.3 Astra. Original files and conversation history are never modified.',
+        description: 'Choose how much detail the plugin keeps when converting audio for the active audio-capable model. Original files and conversation history are never modified.',
         groupTitle: 'Listening precision',
         groupHint: 'Changes are saved in your DSH configuration and apply to the next audio request.',
         'compact.name': 'Data saver',
@@ -37,7 +37,7 @@ window.__ModuleLoader__.load({
       },
       zh: {
         title: '音频精度',
-        description: '选择插件把音频发给 GPT-6.3 Astra 时保留的细节程度。原始文件和对话历史不会被修改。',
+        description: '选择插件把音频发给当前音频理解模型时保留的细节程度。原始文件和对话历史不会被修改。',
         groupTitle: '听音精度',
         groupHint: '保存到 DSH 配置后，对下一次音频请求生效，无需重启插件。',
         'compact.name': '省流',

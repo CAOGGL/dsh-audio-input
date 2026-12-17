@@ -1,10 +1,10 @@
 # 验证记录
 
-本页只保留可公开复现的验证摘要。验证环境为 Windows、DeepSeek Harness Desktop `0.3.0-rc.2`、`@earendil-works/pi-ai 1.9.0`、OpenAI `gpt-6.3-astra`（Responses API）。
+本页只保留可公开复现的验证摘要。验证环境为 Windows、DeepSeek Harness Desktop `0.3.0-rc.2`、`@earendil-works/pi-ai 1.9.0`、OpenAI `gpt-6.3-astra`（Responses API）。Astra 是已完成真实听音验收的参考模型；运行时匹配所有 `model.api === "openai-responses"` 的音频理解模型，不设置厂商或型号白名单。
 
 ## 官方协议依据
 
-- [OpenAI Audio understanding](https://developers.openai.com/api/docs/guides/audio-understanding.md)：Astra 通过 Responses `input_audio.audio_url` 接收内联音频；单个 data URL 上限 50 MiB，单次请求解码后的音频上限 64 MiB，单个录音最长 20 分钟。
+- [OpenAI Audio understanding](https://developers.openai.com/api/docs/guides/audio-understanding.md)：以 Astra 为例说明 Responses `input_audio.audio_url` 内联音频；单个 data URL 上限 50 MiB，单次请求解码后的音频上限 64 MiB，单个录音最长 20 分钟。这是默认预算的依据，其他服务商的上限需另行核对。
 - [OpenAI Responses API reference](https://developers.openai.com/api/reference/resources/responses)：用户内容使用 `input_audio` 项。
 - [GPT-6.3 Astra 模型页](https://developers.openai.com/api/docs/models/gpt-6.3-astra)。
 
@@ -18,7 +18,7 @@
 npm test
 ```
 
-当前 **15 tests, 15 pass, 0 fail**，覆盖：
+当前 **16 tests, 16 pass, 0 fail**，覆盖：
 
 1. DSH 内容寻址音频句柄解析、路径绑定、伪造路径拒绝。
 2. 官方 `input_audio.audio_url` 形状与输入不可变。
@@ -26,14 +26,16 @@ npm test
 4. `listen_audio` 经 `tools/post-execute → additionalContexts` 向父模型注入音频。
 5. 绝对路径与支持扩展名校验。
 6. 最新优先的 60 MiB 解码预算；旧音频省略且不再调用解析器。
-7. 真实 FFmpeg 输出 24 kHz 单声道 64 kbps 默认档。
-8. volatile `precision` 实时引用与默认 `balanced`。
-9. 高精度档的时长回退边界；20 分钟可选择省流或标准。
-10. 同一个 resolver 依次输出 compact / high 两档并复用缓存，无需重建实例。
-11. `clear_audio` 参数校验、路径归约、标记往返。
-12. 按名清理后，标记之前同名音频不再注入；标记之后的重新加载保持活跃。
-13. `clear_audio({all:true})` 清理此前全部音频，之后的音频保持活跃。
-14. 全部音频都被清理时，模型包装器仍传递清理提示，不保留旧附件句柄。
+7. 预算耗尽后更旧音频不再解析。
+8. 真实 FFmpeg 输出 24 kHz 单声道 64 kbps 默认档。
+9. volatile `precision` 实时引用与默认 `balanced`。
+10. 高精度档的时长回退边界；20 分钟可选择省流或标准。
+11. 同一个 resolver 依次输出 compact / high 两档并复用缓存，无需重建实例。
+12. `clear_audio` 参数校验、路径归约、标记往返。
+13. 按名清理后，标记之前同名音频不再注入；标记之后的重新加载保持活跃。
+14. `clear_audio({all:true})` 清理此前全部音频，之后的音频保持活跃。
+15. 全部音频都被清理时，模型包装器仍传递清理提示，不保留旧附件句柄。
+16. 任意 `openai-responses` 模型按格式匹配，旧配置的 provider/model 固定值不再阻挡；其他 API 原样透传。
 
 测试中会启动本地 FFmpeg 转码合成的短 WAV；不会访问模型服务或消耗额度。
 
@@ -101,7 +103,7 @@ await tools.listen_audio({ path: '...\\spoken-code.wav' })
 
 ## 安全与隐私边界
 
-- 只处理目标 `openai / gpt-6.3-astra` 的 `openai-responses` 路由。
+- 只处理 `model.api === "openai-responses"` 的兼容格式路由，不绑定厂商、账户或型号；模型是否真的接受音频由服务商判定。
 - 只识别 DSH 内容寻址附件目录中的真实文件句柄；校验完整 SHA-256 与大小。
 - `listen_audio` 只读取调用者指定且 Host 可读的本地音频。
 - 音频发送到用户配置的模型服务商，不发送到其他地址；插件不提供本地转写。

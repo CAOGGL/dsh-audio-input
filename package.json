@@ -5,10 +5,10 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/CAOGGL/dsh-astra-audio-input.git"
+    "url": "https://github.com/CAOGGL/dsh-audio-input.git"
   },
-  "homepage": "https://github.com/CAOGGL/dsh-astra-audio-input#readme",
-  "description": "Native audio understanding, listen_audio, context cleanup, and tunable audio precision for GPT-6.3 Astra.",
+  "homepage": "https://github.com/CAOGGL/dsh-audio-input#readme",
+  "description": "Native Responses-format audio input for audio-capable models in DeepSeek Harness, with listen_audio, clear_audio, and live precision.",
   "type": "module",
   "main": "index.js",
   "scripts": {

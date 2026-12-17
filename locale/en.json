@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "GPT-6.3 Astra audio input & precision",
-    "description": "Sends audio attachments into GPT-6.3 Astra's context, with listen_audio, clear_audio, and adjustable listening precision.",
+    "title": "Native audio input & precision",
+    "description": "Sends audio into any compatible Responses-format audio-capable model's context, with listen_audio, clear_audio, and adjustable listening precision.",
     "detail": "docs/DETAIL.md"
   }
 }

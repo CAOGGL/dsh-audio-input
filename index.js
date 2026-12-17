@@ -43,8 +43,6 @@ export const DEFAULT_PRECISION = 'balanced'
 export const COMPRESSED_AUDIO = AUDIO_PRECISIONS[DEFAULT_PRECISION]
 
 const DEFAULT_CONFIG = Object.freeze({
-  providers: ['openai'],
-  models: ['gpt-6.3-astra'],
   ffmpegPath: process.env.DSH_FFMPEG_PATH || 'ffmpeg',
   ffprobePath: process.env.DSH_FFPROBE_PATH || 'ffprobe',
 })
@@ -191,13 +189,13 @@ async function ensureFfmpegResult(source, details, config, cacheDir) {
       throw new Error(`Audio attachment "${source.name}" must be compressed before it can be heard natively, and FFmpeg was not found at "${config.ffmpegPath}". Install FFmpeg or configure its path.`)
     }
     const detail = String(error?.stderr || error?.message || error).trim().slice(0, 800)
-    throw new Error(`FFmpeg could not adapt audio attachment "${source.name}" for GPT-6.3 Astra: ${detail}`)
+    throw new Error(`FFmpeg could not adapt audio attachment "${source.name}" for native audio input: ${detail}`)
   }
 }
 
 export function chooseCompressedFormat(duration, requested = COMPRESSED_AUDIO) {
   if (duration > LIMITS.secondsPerRecording) {
-    throw new Error(`Audio attachment is ${Math.round(duration)} seconds long; GPT-6.3 Astra accepts at most ${LIMITS.secondsPerRecording} seconds per recording.`)
+    throw new Error(`Audio attachment is ${Math.round(duration)} seconds long; native audio input accepts at most ${LIMITS.secondsPerRecording} seconds per recording.`)
   }
   const order = ['compact', 'balanced', 'high']
   const requestedIndex = Math.max(0, order.indexOf(requested.id))
@@ -207,7 +205,7 @@ export function chooseCompressedFormat(duration, requested = COMPRESSED_AUDIO) {
     const decoded = Math.ceil(duration * profile.sampleRate * profile.channels * 2)
     if (decoded <= safeBudget) return profile
   }
-  throw new Error('Audio attachment is too long to fit GPT-6.3 Astra\'s decoded-audio budget even at the compact precision.')
+  throw new Error('Audio attachment is too long to fit the decoded-audio budget even at the compact precision.')
 }
 
 async function encodeAudio(source, config, cacheDir, requested = resolvePrecision(config)) {
@@ -236,7 +234,7 @@ async function encodeAudio(source, config, cacheDir, requested = resolvePrecisio
     bitsPerSample: wav?.bitsPerSample,
   }
   if (details.duration !== undefined && details.duration > LIMITS.secondsPerRecording) {
-    throw new Error(`Audio attachment "${source.name}" is ${Math.round(details.duration)} seconds long; GPT-6.3 Astra accepts at most ${LIMITS.secondsPerRecording} seconds per recording.`)
+    throw new Error(`Audio attachment "${source.name}" is ${Math.round(details.duration)} seconds long; native audio input accepts at most ${LIMITS.secondsPerRecording} seconds per recording.`)
   }
   if (details.duration === undefined) {
     throw new Error(`Audio attachment "${source.name}" could not be probed for compression. Install ffprobe or configure its path.`)
@@ -454,7 +452,7 @@ export async function injectAudioPayload(params, pending, resolveAudio, budgetBy
     const occurrence = occurrences[index]
     const { source } = occurrence
     if (remaining === 0) {
-      omit(occurrence, `[Earlier audio recording ${JSON.stringify(source.name)} was omitted from this request to stay within GPT-6.3 Astra's decoded-audio budget. Call listen_audio with its absolute path again if you need to hear it again.]`)
+      omit(occurrence, `[Earlier audio recording ${JSON.stringify(source.name)} was omitted from this request to stay within the model's decoded-audio budget. Call listen_audio with its absolute path again if you need to hear it again.]`)
       continue
     }
     let audio
@@ -471,7 +469,7 @@ export async function injectAudioPayload(params, pending, resolveAudio, budgetBy
       replacements.set(keyOf(occurrence), audio.item)
       remaining -= decodedBytes
     } else {
-      omit(occurrence, `[Earlier audio recording ${JSON.stringify(source.name)} was omitted from this request to stay within GPT-6.3 Astra's decoded-audio budget. Call listen_audio with its absolute path again if you need to hear it again.]`)
+      omit(occurrence, `[Earlier audio recording ${JSON.stringify(source.name)} was omitted from this request to stay within the model's decoded-audio budget. Call listen_audio with its absolute path again if you need to hear it again.]`)
     }
   }
 
@@ -491,14 +489,23 @@ export async function injectAudioPayload(params, pending, resolveAudio, budgetBy
   return changed ? { ...params, input } : params
 }
 
+/**
+ * Capability routing is by wire format, not by a vendor/model allowlist.
+ * Any audio-capable model whose route uses OpenAI Responses can receive the
+ * official `input_audio.audio_url` item. Models on other APIs pass through.
+ * The provider remains responsible for rejecting audio on a model that does
+ * not actually accept it.
+ */
+export function supportsNativeAudioModel(model) {
+  return model?.api === 'openai-responses'
+}
+
 export function wrapModels(originalModels, config, resolveAudio, env = process.env) {
-  const allowedProviders = new Set(config.providers)
-  const allowedModels = new Set(config.models)
   return new Proxy(originalModels, {
     get(target, property, receiver) {
       if (property === 'streamSimple') {
         return (model, context, options) => {
-          if (!allowedModels.has(model?.id) || !allowedProviders.has(model?.provider) || model?.api !== 'openai-responses') {
+          if (!supportsNativeAudioModel(model)) {
             return Reflect.apply(target.streamSimple, target, [model, context, options])
           }
           const { context: nextContext, pending } = tokenizeAudioHandles(context, env)
@@ -575,7 +582,7 @@ async function loadConfigSchema() {
   const z = module.default ?? module
   if (typeof z?.object !== 'function') throw new Error('dsh-audio-input: schemastery did not export a schema builder')
   return z.object({
-    precision: z.union(['compact', 'balanced', 'high']).default(DEFAULT_PRECISION).volatile().description('Audio fidelity sent to GPT-6.3 Astra for native listening. Long recordings automatically fall back to a tier that fits the decoded-audio budget.'),
+    precision: z.union(['compact', 'balanced', 'high']).default(DEFAULT_PRECISION).volatile().description('Audio fidelity sent to audio-capable Responses models for native listening. Long recordings automatically fall back to a tier that fits the decoded-audio budget.'),
   })
 }
 
@@ -585,8 +592,6 @@ export async function apply(ctx, input = {}) {
   const config = {
     ...DEFAULT_CONFIG,
     ...input,
-    providers: input.providers?.length ? [...input.providers] : [...DEFAULT_CONFIG.providers],
-    models: input.models?.length ? [...input.models] : [...DEFAULT_CONFIG.models],
   }
   const adapterPath = adapterModulePath(config)
   const installed = await import(pathToFileURL(adapterPath).href)
@@ -635,7 +640,7 @@ export async function apply(ctx, input = {}) {
   try {
     const registration = ctx.tools.register(defineTool({
       name: 'listen_audio',
-      description: 'Add a local audio recording to your conversation context as a native audio block so that you can hear it directly in your next step. Use this when the user asks you to listen to, transcribe, identify music/sounds in, or analyze an audio file on disk. The tool returns an audio attachment, not a transcript; do not use local speech-to-text as a substitute. Recent recordings are replayed on later turns within GPT-6.3 Astra\'s decoded-audio budget; older recordings may appear as omission notices and can be loaded again by calling listen_audio with their path.',
+      description: 'Add a local audio recording to your conversation context as a native audio block so that you can hear it directly in your next step when the active model accepts Responses-format audio input. Use this when the user asks you to listen to, transcribe, identify music/sounds in, or analyze an audio file on disk. The tool returns an audio attachment, not a transcript; do not use local speech-to-text as a substitute. Recent recordings are replayed on later turns within the native-audio decoded budget; older recordings may appear as omission notices and can be loaded again by calling listen_audio with their path.',
       parameters: {
         path: { type: 'string', required: true, description: 'Absolute path to a supported local audio file: .wav, .mp3, .m4a, .webm, or .ogg.' },
       },

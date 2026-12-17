@@ -1,10 +1,14 @@
-# Audio input for GPT-6.3 Astra
+# Native audio input for Responses-format models
 
-This local Host + Web plugin adds native audio understanding to the installed DSH 0.3.0-rc.2
-OpenAI route without replacing the installed model adapter or rewriting session history.
+This local Host + Web plugin adds native audio understanding to any audio-capable model using
+the installed DSH 0.3.0-rc.2 OpenAI Responses wire format (`model.api === 'openai-responses'`).
+It does not replace the installed model adapter or rewrite session history. GPT-6.3 Astra is the
+reference model used for live verification; there is no hardcoded provider or model allowlist.
 
 Attach a supported audio file (`.wav`, `.mp3`, `.m4a`, `.webm`, or `.ogg`) to a message using
-the normal file upload control while `openai / gpt-6.3-astra` is selected.
+the normal file upload control while an audio-capable Responses-format model is selected.
+Whether a particular model accepts audio is a provider capability; the plugin selects the wire
+format, not the list of models.
 
 The plugin recognises DSH's read-only attachment handle before the model request is sent,
 verifies the content-addressed attachment, and replaces the handle in the outgoing Responses
@@ -47,7 +51,7 @@ budget is applied.
 
 ## `listen_audio` tool
 
-When `openai / gpt-6.3-astra` is active, the Agent can call
+When an audio-capable Responses-format model is active, the Agent can call
 `listen_audio({ "path": "C:\\absolute\\path\\to\\recording.wav" })` on its own. The tool supports
 the same audio types and limits as attachments. It validates and probes the file, creates the
 compressed listening copy, stores a verbatim original through DSH's attachment service, and returns a durable `audio` content
@@ -95,9 +99,11 @@ It affects what the model will hear in future requests from this session.
 The `path` argument must be absolute. The tool reads files available to the DSH Host process;
 whether the Agent can call it is controlled by the same profile/tool availability as other tools.
 
-Limits follow the OpenAI audio understanding guide: inline data URL at most 50 MiB, decoded
+The default limits follow the verified OpenAI audio understanding guide: inline data URL at most 50 MiB, decoded
 audio at most 64 MiB per request, and at most 20 minutes per recording. The plugin keeps a
-60 MiB decoded-audio budget for headroom. Compression requires `ffmpeg` and `ffprobe` on the
+60 MiB decoded-audio budget for headroom; other providers exposing the same format may set
+different limits, so verify against their documentation before importing long recordings.
+Compression requires `ffmpeg` and `ffprobe` on the
 Host PATH (or `ffmpegPath` / `ffprobePath` in config).
 
 This is a local compatibility plugin, not part of the signed DSH distribution. A future DSH

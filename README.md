@@ -1,31 +1,33 @@
 <p align="center">
-  <img src="icon.svg" width="84" height="84" alt="DSH Astra Audio Input icon">
+  <img src="icon.svg" width="84" height="84" alt="DSH Native Audio Input icon">
 </p>
 
-<h1 align="center">DSH Astra Audio Input</h1>
+<h1 align="center">DSH Native Audio Input</h1>
 
-<p align="center"><strong>让 GPT-6.3 Astra 在 DeepSeek Harness 里真正听见，而不只是收到附件元数据。</strong></p>
+<p align="center"><strong>让所有兼容 Responses 音频格式的音频理解模型真正听见，而不只是收到附件元数据。</strong></p>
 
 <p align="center">
   <img alt="DeepSeek Harness 0.3.0-rc.2" src="https://img.shields.io/badge/DSH-0.3.0--rc.2-4f6bed">
-  <img alt="GPT-6.3 Astra" src="https://img.shields.io/badge/model-GPT--6.3%20Astra-10a37f">
-  <img alt="tests 15 passed" src="https://img.shields.io/badge/tests-15%20passed-brightgreen">
+  <img alt="OpenAI Responses input_audio" src="https://img.shields.io/badge/format-Responses%20%C2%B7%20input__audio-10a37f">
+  <img alt="tests 16 passed" src="https://img.shields.io/badge/tests-16%20passed-brightgreen">
   <img alt="MIT License" src="https://img.shields.io/badge/license-MIT-blue">
 </p>
 
-DSH 0.3.0-rc.2 的模型输入只有文本和图片。通用音频附件在进入模型前会被投影成路径文字，`pi-ai` 的 Responses 转换器也不会生成 `input_audio`。这个插件补上缺失的原生听音链路：**原始音频直接进入当前主模型上下文，没有本地语音转写，也没有第二个模型写摘要。**
+DSH 0.3.0-rc.2 的模型输入只有文本和图片。通用音频附件在进入模型前会被投影成路径文字，`pi-ai` 的 Responses 转换器也不会生成 `input_audio`。这个插件补上缺失的原生听音链路：**只要当前模型使用兼容的 Responses 音频格式并具备音频理解能力，音频就直接进入当前主模型上下文，没有本地语音转写，也没有第二个模型写摘要。**
 
-> 社区插件，不是 OpenAI 或 DeepSeek 官方项目。当前针对 DSH Desktop `0.3.0-rc.2`、`@earendil-works/pi-ai 1.9.0` 与 `openai / gpt-6.3-astra` 验证。
+插件不绑定 OpenAI 账户、供应商或 Astra 型号。路由按接口格式判断：任何 `model.api === "openai-responses"` 的模型都会经过桥接，由服务商判断该型号是否真的接受音频。**GPT-6.3 Astra 是已完成真实听音验证的参考模型，不是唯一支持目标。**
+
+> 社区插件，不是 OpenAI 或 DeepSeek 官方项目。当前在 DSH Desktop `0.3.0-rc.2`、`@earendil-works/pi-ai 1.9.0` 上用 GPT-6.3 Astra 完成实机验证；其他同格式音频模型的听感与上限取决于各自服务商。
 
 ## 主要优势
 
 | 优势 | 意味着什么 |
 | --- | --- |
-| **主模型原生听音，PTC 也生效** | 音频以 Responses API 官方 `input_audio.audio_url` 进入当前 Agent，下一步就能直接回答。尤其修复了 PTC `code_run` 内调用工具时，嵌套 `audio` 块到不了父模型的断层。 |
+| **所有兼容音频模型共用一条原生链路** | 不硬编码模型 ID 或供应商；任何具备音频理解能力的 Responses 格式模型都走官方 `input_audio.audio_url`。尤其修复了 PTC `code_run` 内调用工具时，嵌套 `audio` 块到不了父模型的断层。 |
 | **设置页实时调精度，不用重启** | “设置 → 音频精度”提供省流、标准、高精度三档。保存写入 DSH volatile 配置，下一次音频请求立即按新档编码，原件始终不变。 |
 | **Agent 自己听，也能自己清理** | `listen_audio` 按本地路径加载音频；`clear_audio` 清理指定文件或全部较早音频，释放上下文预算。清理不删原件和历史，再次 `listen_audio` 即恢复。 |
 
-## 1. 真正进入主模型上下文，包括 PTC `code_run`
+## 1. 所有同格式音频理解模型都能真正进入主模型上下文，包括 PTC `code_run`
 
 Agent 可以自己决定听哪个文件：
 
@@ -83,32 +85,32 @@ clear_audio({ "all": true })
 
 ## 实测摘要
 
-- **15 项自动化测试全部通过**：官方 `input_audio` 协议、内容寻址附件校验、PTC 上下文注入、最近优先预算、三档编码与缓存隔离、长录音自动回退、`clear_audio` 标记与重新加载。
+- **16 项自动化测试全部通过**：官方 `input_audio` 协议、任意 Responses 模型格式匹配、内容寻址附件校验、PTC 上下文注入、最近优先预算、三档编码与缓存隔离、长录音自动回退、`clear_audio` 标记与重新加载。
 - **目标历史音频压缩**：一次真实长会话里七段素材解码量原本合计 **74.52 MB**，会超过 64 MiB 上限；统一转码后合计 **20.28 MB**，七段全部保留。
 - **完整原曲压缩**：84,231,404 字节、477.5 秒的 WAV → 24 kHz 单声道 64 kbps MP3，最终内联 data URL 约 **4.86 MiB**，解码估算 **21.86 MiB**，原始文件未改。
-- **真实听觉验证**：压缩后的 `spoken-code.wav`（实际输入 `mp3 / 24000 Hz / 1 channel / 64 kbps`）下一模型步骤直接答出 `7429`；高精度档同样直接答出 `7429`。
+- **真实听觉验证（参考模型 GPT-6.3 Astra）**：压缩后的 `spoken-code.wav`（实际输入 `mp3 / 24000 Hz / 1 channel / 64 kbps`）下一模型步骤直接答出 `7429`；高精度档同样直接答出 `7429`。
 
-更详细的设计说明见 [docs/DETAIL.md](docs/DETAIL.md)，测试记录见 [docs/TESTING.md](docs/TESTING.md)。
+更详细的设计说明见 [docs/DETAIL.md](docs/DETAIL.md)，测试记录见 [docs/TESTING.md](docs/TESTING.md)。文中的 GPT-6.3 Astra 是验证参考，不是收窄支持范围。
 
 ## 安装
 
 **前置条件**
 
 - DeepSeek Harness Desktop `0.3.0-rc.2`（其他版本可能改变插件依赖的私有接口，需要重新验收）。
-- 已配置 OpenAI Responses 提供商，并选择 `gpt-6.3-astra` 模型。
+- 已配置使用兼容 Responses 音频格式的提供商，并选择具备音频理解能力的模型（例如已验证的 `openai / gpt-6.3-astra`）。
 - 运行 DSH Host 的电脑 `PATH` 中有 `ffmpeg` 和 `ffprobe`（也能通过插件配置 `ffmpegPath` / `ffprobePath` 指定）。
 - 当前主要在 Windows 上验证。
 
 **安装步骤**
 
 1. 从 GitHub 获取本仓库，或在 DSH 的 **插件 → 添加插件** 中选择本目录 / GitHub 地址安装。
-2. 确认 **GPT-6.3 Astra 音频输入与精度** 已启用。
-3. 新建会话选择 `openai / gpt-6.3-astra`，直接让 Agent 读取本地音频，或打开 **设置 → 音频精度** 选择档位。
+2. 确认 **原生音频输入与精度** 已启用。
+3. 新建会话选择任一兼容且支持音频的模型，直接让 Agent 读取本地音频，或打开 **设置 → 音频精度** 选择档位。
 
 命令行安装（按你的 DSH profile 替换 `<profile>`）：
 
 ```bash
-dsh plugin --profile <profile> add file:/absolute/path/to/dsh-astra-audio-input
+dsh plugin --profile <profile> add file:/absolute/path/to/dsh-audio-input
 ```
 
 > Desktop 的 `desktop` profile 由桌面应用管理；如果 CLI 拒绝写入，直接在 DSH 插件页添加本地目录即可。
@@ -145,10 +147,10 @@ FileBlock / durable attachment
 pi-ai onPayload：token → { type: "input_audio", audio_url: "data:audio/mpeg;base64,..." }
         │
         ▼
-GPT-6.3 Astra 在当前主 Agent 中直接听见
+当前音频理解模型在主 Agent 中直接听见
 ```
 
-- **仅目标路由**：默认只处理 `openai / gpt-6.3-astra` 且 API 为 `openai-responses` 的调用，其他模型沿用原行为。
+- **按格式泛化，不设厂商/型号白名单**：任何 `model.api === "openai-responses"` 的模型都可以走桥接；兼容 Chat Completions 或其他协议的模型沿用原行为。模型是否真的具备音频输入能力由服务商决定，不能接收音频的模型会被上游拒绝。
 - **不替换适配器**：动态包装已安装 `PiAiAdapter` 的模型快照与 `onPayload`，不修改 `app.asar`，不改 DSH 会话格式。
 - **不信任路径文字**：只接受真正的 DSH 内容寻址附件回执，并校验 SHA-256 与大小；`listen_audio` 的文件读取由工具执行者控制。
 - **原件不可变**：压缩只发生在临时目录，所有历史仍引用原附件，之后可选任意精度重新编码。
