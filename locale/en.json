@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Native audio input & precision",
-    "description": "Sends audio into any compatible Responses-format audio-capable model's context, with listen_audio, clear_audio, and adjustable listening precision.",
+    "title": "Native audio & video input and precision",
+    "description": "Native audio and hosted MP4 video understanding for compatible Responses models, with listen_audio, watch_video, media cleanup, precision controls, and session video-upload cache management.",
     "detail": "docs/DETAIL.md"
   }
 }

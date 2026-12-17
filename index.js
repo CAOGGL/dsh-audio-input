@@ -19,6 +19,9 @@ const AUDIO_TYPES = new Map([
   ['.webm', 'audio/webm'],
   ['.ogg', 'audio/ogg'],
 ])
+const VIDEO_TYPES = new Map([
+  ['.mp4', 'video/mp4'],
+])
 
 export const LIMITS = Object.freeze({
   inlineDataUrlBytes: 50 * 1024 * 1024,
@@ -28,6 +31,9 @@ export const LIMITS = Object.freeze({
   // admitted recording remains usable even when it is the only audio present.
   contextAudioBudgetBytes: 60 * 1024 * 1024,
   uploadBytes: 100 * 1024 * 1024,
+  // Conservative local upload limit for hosted native-video Files. The
+  // provider remains authoritative for duration/size limits.
+  videoUploadBytes: 256 * 1024 * 1024,
   secondsPerRecording: 20 * 60,
 })
 
@@ -105,9 +111,17 @@ export function verifyAttachmentPath(handle, env = process.env) {
   if (sha256.slice(0, 2) !== prefix || !sha256.startsWith(handle.digestShort)) return undefined
   if (leaf !== handle.name || leaf !== path.basename(resolved)) return undefined
   const extension = path.extname(leaf).toLowerCase()
-  const mediaType = AUDIO_TYPES.get(extension)
-  if (mediaType === undefined) return undefined
-  return { ...handle, filePath: resolved, sha256, mediaType, extension }
+  const audioType = AUDIO_TYPES.get(extension)
+  const videoType = VIDEO_TYPES.get(extension)
+  if (audioType === undefined && videoType === undefined) return undefined
+  return {
+    ...handle,
+    filePath: resolved,
+    sha256,
+    mediaType: audioType ?? videoType,
+    extension,
+    mediaKind: audioType === undefined ? 'video' : 'audio',
+  }
 }
 
 function parseWav(buffer) {
@@ -315,18 +329,25 @@ export async function toolAudioSource(inputPath, signal) {
 
 export const AUDIO_CLEAR_MARKER_PREFIX = '[DSH_AUDIO_CONTEXT_CLEAR]'
 export const AUDIO_CLEAR_MARKER_SUFFIX = '[/DSH_AUDIO_CONTEXT_CLEAR]'
+export const VIDEO_CLEAR_MARKER_PREFIX = '[DSH_VIDEO_CONTEXT_CLEAR]'
+export const VIDEO_CLEAR_MARKER_SUFFIX = '[/DSH_VIDEO_CONTEXT_CLEAR]'
 
 /** Durable, model-visible marker emitted by clear_audio. */
 export function audioClearMarkerText(names, all) {
   return `${AUDIO_CLEAR_MARKER_PREFIX}${JSON.stringify({ names, all })}${AUDIO_CLEAR_MARKER_SUFFIX}`
 }
 
-export function parseAudioClearMarker(text) {
-  if (typeof text !== 'string' || !text.startsWith(AUDIO_CLEAR_MARKER_PREFIX)) return undefined
-  const end = text.indexOf(AUDIO_CLEAR_MARKER_SUFFIX, AUDIO_CLEAR_MARKER_PREFIX.length)
+/** Durable, model-visible marker emitted by clear_video. */
+export function videoClearMarkerText(names, all) {
+  return `${VIDEO_CLEAR_MARKER_PREFIX}${JSON.stringify({ names, all })}${VIDEO_CLEAR_MARKER_SUFFIX}`
+}
+
+function parseClearMarker(text, prefix, suffix) {
+  if (typeof text !== 'string' || !text.startsWith(prefix)) return undefined
+  const end = text.indexOf(suffix, prefix.length)
   if (end < 0) return undefined
   try {
-    const value = JSON.parse(text.slice(AUDIO_CLEAR_MARKER_PREFIX.length, end))
+    const value = JSON.parse(text.slice(prefix.length, end))
     if (typeof value?.all !== 'boolean' || !Array.isArray(value.names) || !value.names.every(name => typeof name === 'string')) return undefined
     return { names: value.names, all: value.all }
   } catch {
@@ -334,60 +355,106 @@ export function parseAudioClearMarker(text) {
   }
 }
 
+export function parseAudioClearMarker(text) {
+  return parseClearMarker(text, AUDIO_CLEAR_MARKER_PREFIX, AUDIO_CLEAR_MARKER_SUFFIX)
+}
+
+export function parseVideoClearMarker(text) {
+  return parseClearMarker(text, VIDEO_CLEAR_MARKER_PREFIX, VIDEO_CLEAR_MARKER_SUFFIX)
+}
+
 const normalizedAudioName = name => name.toLowerCase()
 
-/** Validate clear_audio arguments into a bounded canonical selection. */
-export function normalizeClearAudioArgs(args = {}) {
-  if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new Error('clear_audio expects an object with optional names or all')
-  if (args.all !== undefined && typeof args.all !== 'boolean') throw new Error('clear_audio all must be a boolean')
-  if (args.names !== undefined && !Array.isArray(args.names)) throw new Error('clear_audio names must be an array of audio file names')
+function normalizeClearMediaArgs(command, args, types, kind) {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new Error(`${command} expects an object with optional names or all`)
+  if (args.all !== undefined && typeof args.all !== 'boolean') throw new Error(`${command} all must be a boolean`)
+  if (args.names !== undefined && !Array.isArray(args.names)) throw new Error(`${command} names must be an array of ${kind} file names`)
   const names = []
   const seen = new Set()
   for (const raw of args.names ?? []) {
-    if (typeof raw !== 'string') throw new Error('clear_audio names must contain only strings')
+    if (typeof raw !== 'string') throw new Error(`${command} names must contain only strings`)
     const trimmed = raw.trim().replace(/[\\/]+$/, '')
     const name = trimmed.split(/[\\/]/).at(-1) ?? ''
-    if (name.length === 0 || name.length > 255 || name === '.' || name === '..') throw new Error(`clear_audio received an invalid audio name: ${JSON.stringify(raw)}`)
-    if (!AUDIO_TYPES.has(path.extname(name).toLowerCase())) throw new Error(`clear_audio only accepts audio file names (${[...AUDIO_TYPES.keys()].join(', ')}): ${JSON.stringify(raw)}`)
+    if (name.length === 0 || name.length > 255 || name === '.' || name === '..') throw new Error(`${command} received an invalid ${kind} name: ${JSON.stringify(raw)}`)
+    if (!types.has(path.extname(name).toLowerCase())) throw new Error(`${command} only accepts ${kind} file names (${[...types.keys()].join(', ')}): ${JSON.stringify(raw)}`)
     const normalized = normalizedAudioName(name)
     if (seen.has(normalized)) continue
     seen.add(normalized)
     names.push(name)
   }
-  if (names.length > 64) throw new Error('clear_audio accepts at most 64 distinct names per call')
+  if (names.length > 64) throw new Error(`${command} accepts at most 64 distinct names per call`)
   const all = args.all === true
-  if (!all && names.length === 0) throw new Error('clear_audio requires at least one audio file name, or all: true')
+  if (!all && names.length === 0) throw new Error(`${command} requires at least one ${kind} file name, or all: true`)
   return { names, all }
 }
 
+/** Validate clear_audio arguments into a bounded canonical selection. */
+export function normalizeClearAudioArgs(args = {}) {
+  return normalizeClearMediaArgs('clear_audio', args, AUDIO_TYPES, 'audio')
+}
+
+/** Validate clear_video arguments into a bounded canonical selection. */
+export function normalizeClearVideoArgs(args = {}) {
+  return normalizeClearMediaArgs('clear_video', args, VIDEO_TYPES, 'video')
+}
+
 /**
- * Replace a DSH attachment handle inside a pi-ai context with an
- * unguessable ASCII token. Tokens survive pi-ai's transcript conversion and
- * are replaced by native input_audio items in onPayload before HTTP dispatch.
+ * Replace DSH audio/video attachment handles inside a pi-ai context with
+ * unguessable ASCII tokens. Tokens survive pi-ai's transcript conversion and
+ * become Responses `input_audio` / `input_video_reference` items in onPayload.
  *
- * Durable clear_audio markers suppress matching older occurrences in outgoing
- * requests only. A later occurrence (for example a new listen_audio load) is
- * newer than the marker and becomes active again without extra state.
+ * Durable clear_audio / clear_video markers suppress matching older
+ * occurrences in outgoing requests only. A later occurrence is newer than the
+ * marker and becomes active again without extra state.
  */
 export function tokenizeAudioHandles(context, env = process.env) {
-  let clearAllAt = -1
-  const clearNameAt = new Map()
-  let hasClearMarkers = false
+  let audioClearAllAt = -1
+  let videoClearAllAt = -1
+  const audioClearNameAt = new Map()
+  const videoClearNameAt = new Map()
+  let hasAudioMarkers = false
+  let hasVideoMarkers = false
+  // Responses rejects hosted video previews mixed with client-handoff tools
+  // such as DSH's code_run. The native video preview is therefore valid only
+  // in the step after it was loaded during the latest human turn. Once a new
+  // human message arrives, older video handles are transiently replaced by a
+  // notice and DSH's regular tool list is restored; watch_video can load the
+  // MP4 again. Durable files and history are never changed.
+  let latestHumanMessageAt = -1
+  context.messages.forEach((message, messageIndex) => {
+    if (message?.role === 'user' && (message.source?.kind === undefined || message.source.kind === 'user')) {
+      latestHumanMessageAt = Math.max(latestHumanMessageAt, messageIndex)
+    }
+  })
+  const collect = (marker, allRef, names) => {
+    if (marker.all) allRef.value = Math.max(allRef.value, marker.at)
+    for (const name of marker.names) {
+      const normalized = normalizedAudioName(name)
+      names.set(normalized, Math.max(names.get(normalized) ?? -1, marker.at))
+    }
+  }
   context.messages.forEach((message, messageIndex) => {
     if (!message || message.role !== 'user' || !Array.isArray(message.content)) return
     for (const item of message.content) {
       if (!item || item.type !== 'text' || typeof item.text !== 'string') continue
-      const marker = parseAudioClearMarker(item.text)
-      if (marker === undefined) continue
-      hasClearMarkers = true
-      if (marker.all) clearAllAt = Math.max(clearAllAt, messageIndex)
-      for (const name of marker.names) {
-        const normalized = normalizedAudioName(name)
-        clearNameAt.set(normalized, Math.max(clearNameAt.get(normalized) ?? -1, messageIndex))
+      const audioMarker = parseAudioClearMarker(item.text)
+      if (audioMarker !== undefined) {
+        hasAudioMarkers = true
+        const allRef = { value: audioClearAllAt }
+        collect({ ...audioMarker, at: messageIndex }, allRef, audioClearNameAt)
+        audioClearAllAt = allRef.value
+      }
+      const videoMarker = parseVideoClearMarker(item.text)
+      if (videoMarker !== undefined) {
+        hasVideoMarkers = true
+        const allRef = { value: videoClearAllAt }
+        collect({ ...videoMarker, at: messageIndex }, allRef, videoClearNameAt)
+        videoClearAllAt = allRef.value
       }
     }
   })
   const pending = new Map()
+  const pendingVideo = new Map()
   let changed = false
   const messages = context.messages.map((message, messageIndex) => {
     if (!message || message.role !== 'user' || !Array.isArray(message.content)) return message
@@ -396,8 +463,34 @@ export function tokenizeAudioHandles(context, env = process.env) {
       if (!item || item.type !== 'text' || typeof item.text !== 'string') return item
       const source = verifyAttachmentPath(parseDshFileHandle(item.text), env)
       if (source === undefined) return item
-      if (hasClearMarkers) {
-        const clearedAt = Math.max(clearAllAt, clearNameAt.get(normalizedAudioName(source.name)) ?? -1)
+      if (source.mediaKind === 'video') {
+        if (hasVideoMarkers) {
+          const clearedAt = Math.max(videoClearAllAt, videoClearNameAt.get(normalizedAudioName(source.name)) ?? -1)
+          if (messageIndex < clearedAt) {
+            changed = true
+            messageChanged = true
+            return {
+              ...item,
+              text: `[Video recording ${JSON.stringify(source.name)} was cleared from the active viewing context by clear_video. It is not sent to the model unless loaded again with watch_video.]`,
+            }
+          }
+        }
+        if (messageIndex < latestHumanMessageAt) {
+          changed = true
+          messageChanged = true
+          return {
+            ...item,
+            text: `[Earlier video recording ${JSON.stringify(source.name)} was shown during a previous native-video step. It is omitted from this later step so DSH tools can run again; call watch_video with its absolute path if you need to view it again.]`,
+          }
+        }
+        const token = `VIDEO_ATTACHMENT_${randomUUID().replaceAll('-', '')}`
+        pendingVideo.set(token, source)
+        changed = true
+        messageChanged = true
+        return { ...item, text: token }
+      }
+      if (hasAudioMarkers) {
+        const clearedAt = Math.max(audioClearAllAt, audioClearNameAt.get(normalizedAudioName(source.name)) ?? -1)
         if (messageIndex < clearedAt) {
           changed = true
           messageChanged = true
@@ -415,7 +508,7 @@ export function tokenizeAudioHandles(context, env = process.env) {
     })
     return messageChanged ? { ...message, content } : message
   })
-  return { context: changed ? { ...context, messages } : context, pending }
+  return { context: changed ? { ...context, messages } : context, pending, pendingVideo }
 }
 
 /**
@@ -489,6 +582,268 @@ export async function injectAudioPayload(params, pending, resolveAudio, budgetBy
   return changed ? { ...params, input } : params
 }
 
+/** Validate one explicit local MP4 path passed to the watch_video tool. */
+export async function toolVideoSource(inputPath, signal, maxBytes = LIMITS.videoUploadBytes) {
+  if (typeof inputPath !== 'string' || path.isAbsolute(inputPath) === false) {
+    throw new Error('watch_video requires an absolute local MP4 file path')
+  }
+  const filePath = path.resolve(inputPath)
+  const extension = path.extname(filePath).toLowerCase()
+  const mediaType = VIDEO_TYPES.get(extension)
+  if (mediaType === undefined) {
+    throw new Error(`watch_video does not support "${extension || '(no extension)'}"; supported video type is .mp4`)
+  }
+  const fileStat = await stat(filePath)
+  if (!fileStat.isFile()) throw new Error(`watch_video path is not a regular file: ${filePath}`)
+  if (fileStat.size === 0) throw new Error(`watch_video file is empty: ${filePath}`)
+  if (fileStat.size > maxBytes) {
+    throw new Error(`watch_video file is ${fileStat.size} bytes; the local video upload limit is ${maxBytes} bytes.`)
+  }
+  const data = await readFile(filePath, signal === undefined ? undefined : { signal })
+  if (data.length < 12 || data.toString('ascii', 4, 8) !== 'ftyp') {
+    throw new Error(`watch_video requires a valid MP4 container: ${filePath}`)
+  }
+  const sha256 = createHash('sha256').update(data).digest('hex')
+  return { filePath, name: path.basename(filePath), bytes: data.length, sha256, mediaType, extension, mediaKind: 'video', data }
+}
+
+/** Derive the Files API endpoint from a pi-ai Responses base URL. */
+export function filesEndpoint(baseUrl) {
+  if (typeof baseUrl !== 'string' || baseUrl.trim() === '') throw new Error('The active Responses provider does not expose a base URL for hosted video uploads.')
+  let url
+  try {
+    url = new URL(baseUrl)
+  } catch {
+    throw new Error('The active Responses provider has an invalid base URL for hosted video uploads.')
+  }
+  let pathname = url.pathname.replace(/\/+$/, '')
+  if (/\/responses$/i.test(pathname)) pathname = pathname.replace(/\/responses$/i, '/files')
+  else pathname = `${pathname}/files`
+  url.pathname = pathname
+  url.search = ''
+  url.hash = ''
+  return url.toString()
+}
+
+function hostedVideoHeaders(configured, apiKey) {
+  const headers = new Headers(configured ?? {})
+  headers.delete('content-type')
+  headers.delete('content-length')
+  headers.set('accept', 'application/json')
+  if (typeof apiKey === 'string' && apiKey.length > 0 && !headers.has('authorization') && !headers.has('api-key')) {
+    headers.set('authorization', `Bearer ${apiKey}`)
+  }
+  return headers
+}
+
+async function readVerifiedVideo(source) {
+  const fileStat = await stat(source.filePath)
+  if (fileStat.size !== source.bytes) throw new Error(`Video recording "${source.name}" has changed size since it was admitted.`)
+  const data = await readFile(source.filePath)
+  const sha256 = createHash('sha256').update(data).digest('hex')
+  if (sha256 !== source.sha256) throw new Error(`Video recording "${source.name}" failed its integrity check.`)
+  return data
+}
+
+async function uploadHostedVideo(source, entry, fetchImpl) {
+  const data = await readVerifiedVideo(source)
+  const form = new FormData()
+  form.append('purpose', 'user_data')
+  form.append('file', new Blob([data], { type: source.mediaType || 'video/mp4' }), source.name)
+  let response
+  try {
+    response = await fetchImpl(`${entry.endpoint}`, {
+      method: 'POST',
+      headers: hostedVideoHeaders(entry.headers, entry.apiKey),
+      body: form,
+      signal: AbortSignal.timeout(10 * 60 * 1000),
+    })
+  } catch (error) {
+    throw new Error(`Hosted video upload for "${source.name}" failed: ${error?.message || error}`)
+  }
+  if (!response?.ok) {
+    let detail = ''
+    try { detail = (await response.text()).slice(0, 500) } catch {}
+    throw new Error(`Hosted video upload for "${source.name}" failed (HTTP ${response?.status ?? 'unknown'})${detail ? `: ${detail}` : ''}`)
+  }
+  let payload
+  try {
+    payload = await response.json()
+  } catch {
+    throw new Error(`Hosted video upload for "${source.name}" returned an invalid Files API response.`)
+  }
+  if (typeof payload?.id !== 'string' || payload.id.length === 0) {
+    throw new Error(`Hosted video upload for "${source.name}" did not return a file_id.`)
+  }
+  return {
+    fileId: payload.id,
+    bytes: Number(payload.bytes) || source.bytes,
+    remoteCreatedAt: Number.isFinite(Number(payload.created_at)) ? Number(payload.created_at) * 1000 : Date.now(),
+  }
+}
+
+/**
+ * Per-Host cache of uploaded hosted-video Files. Keys include session, account
+ * credential fingerprint, Files endpoint and content SHA-256. Raw credentials
+ * stay in memory only and are never returned by listing tools.
+ */
+export function createVideoUploadCache(options = {}) {
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch
+  const now = options.now ?? Date.now
+  const entries = new Map()
+  const fingerprint = value => createHash('sha256').update(String(value ?? '')).digest('hex').slice(0, 16)
+  function describeTransport(transport) {
+    const endpoint = filesEndpoint(transport?.baseUrl)
+    return {
+      endpoint,
+      sessionId: transport?.sessionId === undefined ? 'global' : String(transport.sessionId),
+      apiKey: typeof transport?.apiKey === 'string' ? transport.apiKey : undefined,
+      headers: transport?.headers && typeof transport.headers === 'object' ? { ...transport.headers } : {},
+      apiKeyHash: fingerprint(transport?.apiKey),
+    }
+  }
+  function keyFor(source, described) {
+    return `${described.sessionId}|${described.endpoint}|${described.apiKeyHash}|${source.sha256}`
+  }
+  async function deleteRemote(entry, fileId) {
+    const requestFetch = entry.fetchImpl ?? fetchImpl
+    if (typeof requestFetch !== 'function') throw new Error('Files API fetch is unavailable')
+    const response = await requestFetch(`${entry.endpoint}/${encodeURIComponent(fileId)}`, {
+      method: 'DELETE',
+      headers: hostedVideoHeaders(entry.headers, entry.apiKey),
+      signal: AbortSignal.timeout(2 * 60 * 1000),
+    })
+    if (response?.status === 404) return
+    if (!response?.ok) throw new Error(`Files API delete failed with HTTP ${response?.status ?? 'unknown'}`)
+  }
+  async function resolve(source, transport) {
+    const requestFetch = typeof transport?.fetch === 'function' ? transport.fetch : fetchImpl
+    if (typeof requestFetch !== 'function') throw new Error('Hosted video upload requires fetch support in this DSH Host.')
+    const described = describeTransport(transport)
+    const key = keyFor(source, described)
+    let entry = entries.get(key)
+    if (entry === undefined) {
+      entry = {
+        key, sessionId: described.sessionId, endpoint: described.endpoint,
+        apiKey: described.apiKey, headers: described.headers, apiKeyHash: described.apiKeyHash,
+        fetchImpl: requestFetch,
+        sha256: source.sha256, name: source.name, sourceBytes: source.bytes,
+        status: 'uploading', fileId: undefined, bytes: source.bytes,
+        createdAt: now(), lastUsedAt: now(),
+      }
+      entries.set(key, entry)
+      entry.promise = uploadHostedVideo(source, entry, requestFetch).then(async result => {
+        entry.fileId = result.fileId
+        entry.bytes = result.bytes
+        entry.remoteCreatedAt = result.remoteCreatedAt
+        entry.status = 'ready'
+        entry.lastUsedAt = now()
+        if (entries.get(key) !== entry) {
+          // The cache was cleared while the upload was in flight: do not leave
+          // the newly uploaded remote file orphaned.
+          await deleteRemote(entry, result.fileId).catch(() => {})
+        }
+        return result
+      }, error => {
+        if (entries.get(key) === entry) entries.delete(key)
+        throw error
+      })
+    }
+    entry.lastUsedAt = now()
+    return await entry.promise
+  }
+  function list(sessionId) {
+    const wanted = String(sessionId ?? 'global')
+    return [...entries.values()]
+      .filter(entry => entry.sessionId === wanted)
+      .sort((left, right) => right.lastUsedAt - left.lastUsedAt)
+      .map(entry => ({
+        name: entry.name, bytes: entry.bytes, fileId: entry.fileId ?? null, status: entry.status,
+        uploadedAt: new Date(entry.remoteCreatedAt ?? entry.createdAt).toISOString(), lastUsedAt: new Date(entry.lastUsedAt).toISOString(),
+      }))
+  }
+  async function clear(sessionId, selection = {}) {
+    const wanted = String(sessionId ?? 'global')
+    const names = new Set((selection.names ?? []).map(name => normalizedAudioName(name)))
+    const targets = [...entries.values()].filter(entry => entry.sessionId === wanted
+      && (selection.all === true || names.has(normalizedAudioName(entry.name))))
+    const failures = []
+    let cleared = 0
+    for (const entry of targets) {
+      if (entry.status !== 'ready' || typeof entry.fileId !== 'string') {
+        entries.delete(entry.key)
+        cleared++
+        continue
+      }
+      try {
+        await deleteRemote(entry, entry.fileId)
+        if (entries.get(entry.key) === entry) entries.delete(entry.key)
+        cleared++
+      } catch (error) {
+        failures.push({ name: entry.name, error: error?.message || String(error) })
+      }
+    }
+    return { cleared, failures }
+  }
+  async function dispose() {
+    const targets = [...entries.values()]
+    entries.clear()
+    await Promise.allSettled(targets.filter(entry => entry.status === 'ready' && typeof entry.fileId === 'string')
+      .map(entry => deleteRemote(entry, entry.fileId)))
+  }
+  return { resolve, list, clear, dispose, keyFor: (source, transport) => keyFor(source, describeTransport(transport)) }
+}
+
+/** Replace video tokens with hosted Files references and enable server video_read. */
+export async function injectVideoPayload(params, pendingVideo, resolveVideo, transport) {
+  if (pendingVideo.size === 0 || !Array.isArray(params?.input)) return params
+  const occurrences = []
+  for (let itemIndex = 0; itemIndex < params.input.length; itemIndex++) {
+    const item = params.input[itemIndex]
+    if (!item || item.role !== 'user' || !Array.isArray(item.content)) continue
+    for (let partIndex = 0; partIndex < item.content.length; partIndex++) {
+      const part = item.content[partIndex]
+      const source = part?.type === 'input_text' && typeof part.text === 'string' ? pendingVideo.get(part.text) : undefined
+      if (source !== undefined) occurrences.push({ itemIndex, partIndex, source })
+    }
+  }
+  if (occurrences.length === 0) return params
+  const bySha = new Map()
+  for (const { source } of occurrences) {
+    if (!bySha.has(source.sha256)) bySha.set(source.sha256, source)
+  }
+  const uploaded = new Map()
+  for (const [sha256, source] of bySha) {
+    const result = await resolveVideo(source, transport)
+    if (typeof result?.fileId !== 'string' || result.fileId.length === 0) throw new Error(`Hosted video upload for "${source.name}" did not return a usable file_id.`)
+    uploaded.set(sha256, result.fileId)
+  }
+  let changed = false
+  const input = params.input.map((item, itemIndex) => {
+    if (!item || item.role !== 'user' || !Array.isArray(item.content)) return item
+    let itemChanged = false
+    const content = item.content.map((part, partIndex) => {
+      const occurrence = occurrences.find(candidate => candidate.itemIndex === itemIndex && candidate.partIndex === partIndex)
+      if (occurrence === undefined) return part
+      changed = true
+      itemChanged = true
+      return { type: 'input_video_reference', execution: 'server', file_id: uploaded.get(occurrence.source.sha256) }
+    })
+    return itemChanged ? { ...item, content } : item
+  })
+  if (!changed) return params
+  // The hosted native-video preview cannot be combined with tools that need a
+  // client handoff. Keep only existing server-executed tools (if any), add the
+  // official server video_read tool, and omit forced client tool choices for
+  // this one native-video step. DSH restores its normal tools on the next step.
+  const tools = (Array.isArray(params.tools) ? params.tools : [])
+    .filter(tool => tool?.execution === 'server' && tool?.type !== 'video_read')
+  tools.push({ type: 'video_read', execution: 'server' })
+  const nextParams = { ...params, input, tools }
+  if (nextParams.tool_choice !== undefined) delete nextParams.tool_choice
+  return nextParams
+}
+
 /**
  * Capability routing is by wire format, not by a vendor/model allowlist.
  * Any audio-capable model whose route uses OpenAI Responses can receive the
@@ -500,7 +855,7 @@ export function supportsNativeAudioModel(model) {
   return model?.api === 'openai-responses'
 }
 
-export function wrapModels(originalModels, config, resolveAudio, env = process.env) {
+export function wrapModels(originalModels, config, resolveAudio, env = process.env, videoCache = createVideoUploadCache()) {
   return new Proxy(originalModels, {
     get(target, property, receiver) {
       if (property === 'streamSimple') {
@@ -508,11 +863,49 @@ export function wrapModels(originalModels, config, resolveAudio, env = process.e
           if (!supportsNativeAudioModel(model)) {
             return Reflect.apply(target.streamSimple, target, [model, context, options])
           }
-          const { context: nextContext, pending } = tokenizeAudioHandles(context, env)
-          if (pending.size === 0) return Reflect.apply(target.streamSimple, target, [model, nextContext, options])
+          const { context: nextContext, pending, pendingVideo } = tokenizeAudioHandles(context, env)
+          if (pending.size === 0 && pendingVideo.size === 0) return Reflect.apply(target.streamSimple, target, [model, nextContext, options])
+          const baseVideoTransport = {
+            baseUrl: model?.baseUrl,
+            apiKey: options?.apiKey,
+            headers: { ...(model?.headers ?? {}), ...(options?.headers ?? {}) },
+            sessionId: options?.sessionId,
+            fetch: options?.fetch,
+          }
+          // DSH supplies explicit API keys in options. For credential stores
+          // (including pi-ai OAuth sign-in), the Models layer applies them
+          // later in streamSimple, so resolve the same auth view for uploads.
+          const resolveVideoTransport = async () => {
+            if (typeof target.applyAuth !== 'function') return baseVideoTransport
+            let resolved
+            try {
+              resolved = await target.applyAuth(model, options ?? {})
+            } catch (error) {
+              throw new Error(`Could not resolve provider credentials for hosted video upload: ${error?.message || error}`)
+            }
+            const requestOptions = resolved?.requestOptions ?? {}
+            const requestModel = resolved?.requestModel ?? model
+            return {
+              baseUrl: requestModel?.baseUrl ?? model?.baseUrl,
+              apiKey: requestOptions.apiKey ?? options?.apiKey,
+              headers: {
+                ...(model?.headers ?? {}),
+                ...(requestModel?.headers ?? {}),
+                ...(options?.headers ?? {}),
+                ...(requestOptions.headers ?? {}),
+              },
+              sessionId: options?.sessionId,
+              fetch: requestOptions.fetch ?? options?.fetch,
+            }
+          }
           const earlierOnPayload = options?.onPayload
           const onPayload = async (params, selectedModel) => {
-            let nextParams = await injectAudioPayload(params, pending, resolveAudio)
+            let nextParams = params
+            if (pending.size > 0) nextParams = await injectAudioPayload(nextParams, pending, resolveAudio)
+            if (pendingVideo.size > 0) {
+              const videoTransport = await resolveVideoTransport()
+              nextParams = await injectVideoPayload(nextParams, pendingVideo, (source, transport) => videoCache.resolve(source, transport), videoTransport)
+            }
             if (earlierOnPayload !== undefined) {
               const overridden = await earlierOnPayload(nextParams, selectedModel)
               if (overridden !== undefined) nextParams = overridden
@@ -608,13 +1001,14 @@ export async function apply(ctx, input = {}) {
   if (proto[PATCH] !== undefined) proto[PATCH].dispose()
   const originalCurrent = proto.current
   const resolveAudio = createAudioResolver(config)
+  const videoCache = createVideoUploadCache()
   const wrappedSnapshots = new WeakMap()
   const wrappedCurrent = function currentWithAudioInput() {
     const snapshot = originalCurrent.call(this)
     if (!snapshot || typeof snapshot !== 'object' || !snapshot.models) return snapshot
     let wrapped = wrappedSnapshots.get(snapshot)
     if (wrapped === undefined) {
-      wrapped = { ...snapshot, models: wrapModels(snapshot.models, config, resolveAudio) }
+      wrapped = { ...snapshot, models: wrapModels(snapshot.models, config, resolveAudio, process.env, videoCache) }
       wrappedSnapshots.set(snapshot, wrapped)
     }
     return wrapped
@@ -622,7 +1016,11 @@ export async function apply(ctx, input = {}) {
   const state = {
     disposeTool: undefined,
     disposeClearTool: undefined,
+    disposeVideoTool: undefined,
+    disposeClearVideoTool: undefined,
+    disposeManageVideoTool: undefined,
     disposePost: undefined,
+    videoCache,
     dispose() {
       if (typeof state.disposePost === 'function') state.disposePost()
       state.disposePost = undefined
@@ -630,9 +1028,20 @@ export async function apply(ctx, input = {}) {
       state.disposeTool = undefined
       if (typeof state.disposeClearTool === 'function') state.disposeClearTool()
       state.disposeClearTool = undefined
+      if (typeof state.disposeVideoTool === 'function') state.disposeVideoTool()
+      state.disposeVideoTool = undefined
+      if (typeof state.disposeClearVideoTool === 'function') state.disposeClearVideoTool()
+      state.disposeClearVideoTool = undefined
+      if (typeof state.disposeManageVideoTool === 'function') state.disposeManageVideoTool()
+      state.disposeManageVideoTool = undefined
       if (proto.current === wrappedCurrent) proto.current = originalCurrent
       if (proto[PATCH] === state) delete proto[PATCH]
       resolveAudio.clear()
+      if (state.videoCache !== undefined) {
+        const cache = state.videoCache
+        state.videoCache = undefined
+        void cache.dispose().catch(() => {})
+      }
     },
   }
   proto[PATCH] = state
@@ -713,6 +1122,115 @@ export async function apply(ctx, input = {}) {
     }))
     if (typeof clearRegistration === 'function') state.disposeClearTool = clearRegistration
     else if (clearRegistration && typeof clearRegistration.dispose === 'function') state.disposeClearTool = () => clearRegistration.dispose()
+    const watchVideoRegistration = ctx.tools.register(defineTool({
+      name: 'watch_video',
+      description: 'Load a local MP4 recording for native video understanding in your next step. The plugin uploads the original MP4 to the active Responses provider\'s Files API and sends a hosted input_video_reference with the server-side video_read tool. Use this when the user asks you to watch, inspect, identify sounds/scenes in, or analyze a local video. The tool returns a durable video attachment, not a transcript; the active model and provider must support Responses video understanding.',
+      parameters: {
+        path: { type: 'string', required: true, description: 'Absolute path to a local .mp4 video file.' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            attachment: {
+              type: 'object',
+              properties: {
+                attachmentId: { type: 'string', required: true },
+                name: { type: 'string', required: true },
+                bytes: { type: 'number', required: true },
+              },
+              additionalProperties: false,
+              required: true,
+            },
+          },
+          additionalProperties: false,
+        },
+        render: (_args, value) => [
+          { type: 'video', attachment: value.attachment },
+          { type: 'text', text: `Video recording ${JSON.stringify(value.attachment.name)} was loaded for native viewing. The next model request uploads it as a hosted video reference when hosted video understanding is available.` },
+        ],
+      },
+      async execute(args, exec) {
+        exec.signal?.throwIfAborted()
+        const source = await toolVideoSource(args.path, exec.signal)
+        const attachments = ctx.get?.('attachments') ?? ctx.attachments
+        if (typeof attachments?.saveFile !== 'function') throw new Error('watch_video requires the DSH attachment service')
+        const attachment = await attachments.saveFile({ data: source.data, name: source.name })
+        return { attachment }
+      },
+    }))
+    if (typeof watchVideoRegistration === 'function') state.disposeVideoTool = watchVideoRegistration
+    else if (watchVideoRegistration && typeof watchVideoRegistration.dispose === 'function') state.disposeVideoTool = () => watchVideoRegistration.dispose()
+    const clearVideoRegistration = ctx.tools.register(defineTool({
+      name: 'clear_video',
+      description: 'Remove some or all previously loaded video recordings from the active native-video context of this session. Provide names as reported by watch_video (for example ["clip.mp4"]) and/or all: true. Older matching video references stop being sent in future model requests. This does not delete local originals, DSH attachments, hosted Files cache entries, or conversation history; use manage_video_cache to delete cached hosted uploads.',
+      parameters: {
+        names: { type: 'array', items: { type: 'string' }, description: 'MP4 file names from watch_video results. Paths are reduced to their base name; names are matched case-insensitively.' },
+        all: { type: 'boolean', description: 'Clear every video recording that appeared in the context before this call. Later watch_video calls are active again.' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            names: { type: 'array', items: { type: 'string' }, required: true },
+            all: { type: 'boolean', required: true },
+          },
+          additionalProperties: false,
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: value.all
+            ? `Cleared all earlier video recordings from the active viewing context${value.names?.length ? `, including ${value.names.map(name => JSON.stringify(name)).join(', ')}` : ''}. Originals and history remain saved; hosted upload cache is separate.`
+            : `Cleared earlier video recordings from the active viewing context: ${value.names.map(name => JSON.stringify(name)).join(', ')}. Originals and history remain saved; hosted upload cache is separate.`,
+        }],
+      },
+      async execute(args) {
+        return normalizeClearVideoArgs(args)
+      },
+    }))
+    if (typeof clearVideoRegistration === 'function') state.disposeClearVideoTool = clearVideoRegistration
+    else if (clearVideoRegistration && typeof clearVideoRegistration.dispose === 'function') state.disposeClearVideoTool = () => clearVideoRegistration.dispose()
+    const manageVideoRegistration = ctx.tools.register(defineTool({
+      name: 'manage_video_cache',
+      description: 'Inspect or clear this session\'s cache of hosted video uploads. The plugin uploads each MP4 to the provider Files API once per session/account/endpoint/content hash and reuses its file_id. action "status" lists cached uploads; action "clear" deletes selected names or all cached remote Files for this session and removes them from the cache. Run clear_video first when you also want older videos removed from the conversation: clearing only the cache may cause a still-active reference to be uploaded again on the next request.',
+      parameters: {
+        action: { type: 'string', required: true, enum: ['status', 'clear'], description: 'status lists hosted video uploads for this session; clear deletes cached remote Files and removes cache entries.' },
+        names: { type: 'array', items: { type: 'string' }, description: 'For action "clear": MP4 file names to remove. Case-insensitive; paths are reduced to base names.' },
+        all: { type: 'boolean', description: 'For action "clear": delete all hosted video cache entries for this session.' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', required: true },
+            count: { type: 'number', required: true },
+            message: { type: 'string', required: true },
+          },
+          additionalProperties: false,
+        },
+        render: (_args, value) => [{ type: 'text', text: value.message }],
+      },
+      async execute(args, exec) {
+        const sessionId = exec.agent?.session?.id ?? exec.sessionId ?? 'global'
+        if (args.action === 'status') {
+          const entries = state.videoCache.list(sessionId)
+          const message = entries.length === 0
+            ? 'No hosted video uploads are cached for this session.'
+            : `Hosted video upload cache for this session (${entries.length}):\n` + entries.map((entry, index) =>
+              `${index + 1}. ${entry.name} — ${entry.status}, ${entry.bytes} bytes, file_id ${entry.fileId ?? '(upload pending)'}, last used ${entry.lastUsedAt}`).join('\n')
+          return { action: 'status', count: entries.length, message }
+        }
+        if (args.action !== 'clear') throw new Error('manage_video_cache action must be "status" or "clear"')
+        const selection = normalizeClearVideoArgs({ names: args.names, all: args.all })
+        const result = await state.videoCache.clear(sessionId, selection)
+        const failures = result.failures.map(failure => `${failure.name}: ${failure.error}`)
+        const message = `Cleared ${result.cleared} hosted video cache entr${result.cleared === 1 ? 'y' : 'ies'} for this session.`
+          + (failures.length > 0 ? ` Failed to delete ${failures.length}: ${failures.join('; ')}` : ' Remote Files were deleted; original local MP4 files and conversation history were not changed.')
+        return { action: 'clear', count: result.cleared, message }
+      },
+    }))
+    if (typeof manageVideoRegistration === 'function') state.disposeManageVideoTool = manageVideoRegistration
+    else if (manageVideoRegistration && typeof manageVideoRegistration.dispose === 'function') state.disposeManageVideoTool = () => manageVideoRegistration.dispose()
     // PTC's nested tool result is delivered to the program as a canonical JSON
     // value, not as content blocks to the parent model. `additionalContexts`
     // is the supported channel for a tool to add a real user message to the
@@ -730,6 +1248,37 @@ export async function apply(ctx, input = {}) {
         const context = createUserMessage({
           content: [{ type: 'text', text: `${marker}\n${notice}` }],
           source: { kind: 'listen-audio', form: 'notice', summary: 'Audio cleared from active listening context' },
+        })
+        return {
+          ...downstream,
+          additionalContexts: [...(downstream.additionalContexts ?? []), context],
+        }
+      }
+      if (exec.name === 'clear_video') {
+        const value = result.value
+        if (typeof value?.all !== 'boolean' || !Array.isArray(value.names)) return downstream
+        const marker = videoClearMarkerText(value.names, value.all)
+        const notice = value.all
+          ? 'The clear_video tool removed all video recordings already in this conversation from the active native-video context before this point. Local originals and history remain saved, but these older video references are not sent to the model again unless you load them with watch_video. Hosted File cache is managed separately with manage_video_cache.'
+          : `The clear_video tool removed the following earlier video recordings from the active native-video context: ${value.names.map(name => JSON.stringify(name)).join(', ')}. Local originals and history remain saved, but these older video references are not sent to the model again unless you load them with watch_video. Hosted File cache is managed separately with manage_video_cache.`
+        const context = createUserMessage({
+          content: [{ type: 'text', text: `${marker}\n${notice}` }],
+          source: { kind: 'listen-audio', form: 'notice', summary: 'Video cleared from active native-video context' },
+        })
+        return {
+          ...downstream,
+          additionalContexts: [...(downstream.additionalContexts ?? []), context],
+        }
+      }
+      if (exec.name === 'watch_video') {
+        const attachment = result.value?.attachment
+        if (attachment === undefined || typeof attachment.attachmentId !== 'string') return downstream
+        const context = createUserMessage({
+          content: [
+            { type: 'text', text: `The watch_video tool loaded the video recording ${JSON.stringify(attachment.name)} for native video understanding. Watch the attached recording directly before answering.` },
+            { type: 'file', attachment },
+          ],
+          source: { kind: 'listen-audio', form: 'notice', summary: 'Video loaded for native understanding' },
         })
         return {
           ...downstream,

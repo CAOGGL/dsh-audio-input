@@ -8,7 +8,7 @@
     "url": "https://github.com/CAOGGL/dsh-audio-input.git"
   },
   "homepage": "https://github.com/CAOGGL/dsh-audio-input#readme",
-  "description": "Native Responses-format audio input for audio-capable models in DeepSeek Harness, with listen_audio, clear_audio, and live precision.",
+  "description": "Native audio and hosted MP4 video understanding for DeepSeek Harness, with listen_audio, watch_video, media cleanup, and session video-upload cache management.",
   "type": "module",
   "main": "index.js",
   "scripts": {

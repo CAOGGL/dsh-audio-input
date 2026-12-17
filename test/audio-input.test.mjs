@@ -10,15 +10,22 @@ import {
   audioClearMarkerText,
   chooseCompressedFormat,
   createAudioResolver,
+  createVideoUploadCache,
+  filesEndpoint,
   injectAudioPayload,
+  injectVideoPayload,
   normalizeClearAudioArgs,
+  normalizeClearVideoArgs,
   parseDshFileHandle,
   parseAudioClearMarker,
+  parseVideoClearMarker,
   resolvePrecision,
   supportsNativeAudioModel,
   toolAudioSource,
+  toolVideoSource,
   tokenizeAudioHandles,
   verifyAttachmentPath,
+  videoClearMarkerText,
   wrapModels,
 } from '../index.js'
 
@@ -38,6 +45,14 @@ function makeWav({ seconds, sampleRate = 16000, channels = 1, bits = 16, fill = 
   buffer.writeUInt16LE(bits, 34)
   buffer.write('data', 36, 'ascii')
   buffer.writeUInt32LE(dataBytes, 40)
+  return buffer
+}
+
+function makeMp4(tag = 0x22, bytes = 128) {
+  const buffer = Buffer.alloc(Math.max(16, bytes), tag)
+  buffer.writeUInt32BE(buffer.length, 0)
+  buffer.write('ftyp', 4, 'ascii')
+  buffer.write('isom', 8, 'ascii')
   return buffer
 }
 
@@ -480,4 +495,310 @@ test('any Responses-format model matches by capability format, not by hardcoded 
     assert.equal(calls[1].context, context)
     assert.equal(calls[1].options.onPayload, undefined, 'non-Responses APIs pass through untouched')
   })
+})
+
+test('MP4 attachment handles become video tokens without entering the audio pending map', async () => {
+  const audioBytes = makeWav({ seconds: 0.1 })
+  const f = await fixture(audioBytes, 'voice.wav')
+  const videoHandle = await additionalAudio(f, makeMp4(), 'clip.mp4')
+  const context = {
+    messages: [{ role: 'user', content: [{ type: 'text', text: f.handleText }, { type: 'text', text: videoHandle }] }],
+  }
+  const converted = tokenizeAudioHandles(context, f.env)
+  assert.equal(converted.pending.size, 1)
+  assert.equal(converted.pendingVideo.size, 1)
+  assert.equal([...converted.pending.values()][0].name, 'voice.wav')
+  const videoSource = [...converted.pendingVideo.values()][0]
+  assert.equal(videoSource.name, 'clip.mp4')
+  assert.equal(videoSource.mediaKind, 'video')
+  assert.equal(videoSource.mediaType, 'video/mp4')
+  assert.match(converted.context.messages[0].content[0].text, /^AUDIO_ATTACHMENT_/)
+  assert.match(converted.context.messages[0].content[1].text, /^VIDEO_ATTACHMENT_/)
+})
+
+test('watch_video source validation requires an absolute real MP4 and enforces its local limit', async () => {
+  const f = await fixture(makeMp4(), 'clip.mp4')
+  const source = await toolVideoSource(f.filePath)
+  assert.equal(source.name, 'clip.mp4')
+  assert.equal(source.bytes, 128)
+  assert.equal(source.sha256, f.sha256)
+  assert.equal(source.mediaType, 'video/mp4')
+  await assert.rejects(() => toolVideoSource('relative.mp4'), /absolute local MP4/)
+  await assert.rejects(() => toolVideoSource(f.filePath.replace('.mp4', '.wav')), /does not support/)
+  await assert.rejects(() => toolVideoSource(f.filePath, undefined, 100), /local video upload limit/)
+  const fake = await fixture(Buffer.from('not an mp4 container at all'), 'fake.mp4')
+  await assert.rejects(() => toolVideoSource(fake.filePath), /valid MP4 container/)
+})
+
+test('Files endpoint derives from standard Responses base URLs', () => {
+  assert.equal(filesEndpoint('https://api.openai.com/v1'), 'https://api.openai.com/v1/files')
+  assert.equal(filesEndpoint('https://gateway.example/openai/v1/'), 'https://gateway.example/openai/v1/files')
+  assert.equal(filesEndpoint('https://gateway.example/v1/responses'), 'https://gateway.example/v1/files')
+  assert.throws(() => filesEndpoint(''), /does not expose a base URL/)
+  assert.throws(() => filesEndpoint('not a url'), /invalid base URL/)
+})
+
+test('video references use hosted Files execution and enable the server video_read tool', async () => {
+  const source = await toolVideoSource((await fixture(makeMp4(), 'clip.mp4')).filePath)
+  const pendingVideo = new Map([['VIDEO_ATTACHMENT_demo', source]])
+  const transport = { baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test', sessionId: 'session-demo' }
+  const seen = []
+  const original = {
+    model: 'gpt-6.3-astra',
+    tools: [{ type: 'function', name: 'existing_tool' }],
+    input: [{
+      role: 'user',
+      content: [
+        { type: 'input_text', text: 'VIDEO_ATTACHMENT_demo' },
+        { type: 'input_text', text: 'What happens in the clip?' },
+      ],
+    }],
+    stream: true,
+  }
+  const output = await injectVideoPayload(original, pendingVideo, async (videoSource, gotTransport) => {
+    seen.push({ videoSource, gotTransport })
+    return { fileId: 'file-hosted-123' }
+  }, transport)
+  assert.equal(output.input[0].content[0].type, 'input_video_reference')
+  assert.deepEqual(output.input[0].content[0], {
+    type: 'input_video_reference', execution: 'server', file_id: 'file-hosted-123',
+  })
+  assert.equal(output.input[0].content[1].text, 'What happens in the clip?')
+  assert.deepEqual(output.tools, [{ type: 'video_read', execution: 'server' }])
+  assert.equal(original.input[0].content[0].type, 'input_text', 'input params are not mutated')
+  assert.equal(original.tools.length, 1, 'existing tools array is not mutated')
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].gotTransport, transport)
+
+  const alreadyHasTool = await injectVideoPayload({
+    tools: [{ type: 'video_read', execution: 'server' }],
+    input: [{ role: 'user', content: [{ type: 'input_text', text: 'VIDEO_ATTACHMENT_demo' }] }],
+  }, pendingVideo, async () => ({ fileId: 'file-2' }), transport)
+  assert.deepEqual(alreadyHasTool.tools, [{ type: 'video_read', execution: 'server' }])
+})
+
+test('hosted video is active for the next model step only, then DSH tools can run and watch_video can reload it', async () => {
+  const f = await fixture(makeMp4(), 'clip.mp4')
+  const firstTurn = {
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Please inspect the clip.' }] },
+      {
+        role: 'user', source: { kind: 'listen-audio', form: 'notice' },
+        content: [{ type: 'text', text: 'The watch_video tool loaded clip.mp4.' }, { type: 'text', text: f.handleText }],
+      },
+    ],
+  }
+  const viewing = tokenizeAudioHandles(firstTurn, f.env)
+  assert.equal(viewing.pendingVideo.size, 1, 'the freshly loaded video is native in this step')
+  assert.match(viewing.context.messages[1].content[1].text, /^VIDEO_ATTACHMENT_/)
+
+  const laterTurn = {
+    messages: [
+      ...firstTurn.messages,
+      { role: 'assistant', content: [{ type: 'text', text: 'The clip shows red then blue.' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Thanks. Run a tool now.' }] },
+    ],
+  }
+  const restored = tokenizeAudioHandles(laterTurn, f.env)
+  assert.equal(restored.pendingVideo.size, 0, 'older video must not force hosted preview with client tools')
+  assert.match(restored.context.messages[1].content[1].text, /omitted from this later step so DSH tools can run again/)
+
+  // Clear markers are explicit durable user-visible changes, so verify the
+  // automatic one-shot notice in a context that still needs rewritten content.
+  const cleared = {
+    messages: [
+      ...laterTurn.messages,
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `${videoClearMarkerText(['clip.mp4'], false)}\nDone viewing.` }] },
+    ],
+  }
+  const rewritten = tokenizeAudioHandles(cleared, f.env)
+  assert.match(rewritten.context.messages[1].content[1].text, /cleared from the active viewing context by clear_video/)
+
+  const reloaded = {
+    messages: [
+      ...laterTurn.messages,
+      { role: 'assistant', content: [{ type: 'tool-call', name: 'code_run' }] },
+      {
+        role: 'user', source: { kind: 'listen-audio', form: 'notice' },
+        content: [{ type: 'text', text: 'The watch_video tool loaded clip.mp4 again.' }, { type: 'text', text: f.handleText }],
+      },
+    ],
+  }
+  const again = tokenizeAudioHandles(reloaded, f.env)
+  assert.equal(again.pendingVideo.size, 1, 'a later watch_video load becomes active again')
+  assert.match(again.context.messages[5].content[1].text, /^VIDEO_ATTACHMENT_/)
+})
+
+test('video clear markers only suppress older video, and a later watch_video occurrence stays active', async () => {
+  const f = await fixture(makeWav({ seconds: 0.1 }), 'voice.wav')
+  const clipHandle = await additionalAudio(f, makeMp4(), 'clip.mp4')
+  const context = {
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: f.handleText }, { type: 'text', text: clipHandle }] },
+      { role: 'user', content: [{ type: 'text', text: `${videoClearMarkerText(['CLIP.MP4'], false)}\nOlder clip cleared from viewing context.` }] },
+      { role: 'user', content: [{ type: 'text', text: clipHandle }] },
+    ],
+  }
+  const converted = tokenizeAudioHandles(context, f.env)
+  assert.equal(converted.pending.size, 1, 'audio is untouched by clear_video')
+  assert.equal([...converted.pending.values()][0].name, 'voice.wav')
+  assert.equal(converted.pendingVideo.size, 1, 'later video occurrence is active again')
+  assert.match(converted.context.messages[0].content[0].text, /^AUDIO_ATTACHMENT_/)
+  assert.match(converted.context.messages[0].content[1].text, /cleared from the active viewing context by clear_video/)
+  assert.match(converted.context.messages[2].content[0].text, /^VIDEO_ATTACHMENT_/)
+  assert.deepEqual(parseVideoClearMarker(`${videoClearMarkerText(['clip.mp4'], false)}\nnotice`), { names: ['clip.mp4'], all: false })
+  assert.equal(parseVideoClearMarker(audioClearMarkerText([], true)), undefined)
+  assert.deepEqual(normalizeClearVideoArgs({ names: ['C:\\Videos\\CLIP.MP4', 'clip.mp4'] }), { names: ['CLIP.MP4'], all: false })
+  assert.throws(() => normalizeClearVideoArgs({ names: ['voice.wav'] }), /only accepts video file names/)
+  assert.throws(() => normalizeClearVideoArgs({}), /requires at least one video file name/)
+})
+
+test('hosted video cache uploads once per session and deletes remote Files on explicit clear', async () => {
+  const f = await fixture(makeMp4(), 'clip.mp4')
+  const source = await toolVideoSource(f.filePath)
+  const calls = []
+  let uploads = 0
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url: String(url), method: init.method, headers: new Headers(init.headers), body: init.body })
+    if (init.method === 'POST') {
+      uploads++
+      return { ok: true, status: 200, async json() { return { id: `file-uploaded-${uploads}`, bytes: source.bytes, created_at: 1700000000 } } }
+    }
+    if (init.method === 'DELETE') return { ok: true, status: 204 }
+    throw new Error(`unexpected method ${init.method}`)
+  }
+  const cache = createVideoUploadCache({ fetchImpl })
+  const transport = { baseUrl: 'https://api.openai.com/v1/responses', apiKey: 'sk-test-secret', sessionId: 'session-video', headers: { 'x-provider-test': 'yes' } }
+  try {
+    const first = await cache.resolve(source, transport)
+    const second = await cache.resolve(source, transport)
+    assert.equal(first.fileId, 'file-uploaded-1')
+    assert.equal(second.fileId, 'file-uploaded-1')
+    assert.equal(uploads, 1, 'same session/account/endpoint/content reuses the uploaded file ID')
+    const post = calls.find(call => call.method === 'POST')
+    assert.equal(post.url, 'https://api.openai.com/v1/files')
+    assert.equal(post.headers.get('authorization'), 'Bearer sk-test-secret')
+    assert.equal(post.headers.get('x-provider-test'), 'yes')
+    assert.equal(post.headers.has('content-type'), false, 'fetch supplies multipart boundary')
+    assert.ok(post.body instanceof FormData)
+    assert.equal(post.body.get('purpose'), 'user_data')
+    assert.equal(post.body.get('file').name, 'clip.mp4')
+    assert.equal(post.body.get('file').size, source.bytes)
+
+    const listed = cache.list('session-video')
+    assert.equal(listed.length, 1)
+    assert.equal(listed[0].name, 'clip.mp4')
+    assert.equal(listed[0].fileId, 'file-uploaded-1')
+    assert.equal(listed[0].status, 'ready')
+    assert.equal(cache.list('another-session').length, 0)
+    assert.deepEqual(await cache.clear('another-session', { all: true }), { cleared: 0, failures: [] })
+
+    const cleared = await cache.clear('session-video', { names: ['CLIP.MP4'], all: false })
+    assert.deepEqual(cleared, { cleared: 1, failures: [] })
+    assert.equal(cache.list('session-video').length, 0)
+    const deleteCall = calls.find(call => call.method === 'DELETE')
+    assert.equal(deleteCall.url, 'https://api.openai.com/v1/files/file-uploaded-1')
+    assert.equal(deleteCall.headers.get('authorization'), 'Bearer sk-test-secret')
+
+    const again = await cache.resolve(source, transport)
+    assert.equal(again.fileId, 'file-uploaded-2', 'a cleared still-active video is re-uploaded on the next request')
+    assert.equal(uploads, 2)
+  } finally {
+    await cache.dispose()
+  }
+  assert.equal(calls.filter(call => call.method === 'DELETE').length, 2, 'explicit clear and dispose delete remote uploads')
+})
+
+test('model wrapper uploads video from the active stream transport and injects the hosted reference', async () => {
+  const f = await fixture(makeMp4(), 'clip.mp4')
+  let captured
+  let fetchCount = 0
+  const providerFetch = async (url, init) => {
+    fetchCount++
+    if (init.method === 'DELETE') return { ok: true, status: 204 }
+    assert.match(String(url), /\/v1\/files$/)
+    assert.equal(init.method, 'POST')
+    return { ok: true, status: 200, async json() { return { id: 'file-wrapper-video', bytes: 128, created_at: 1700000000 } } }
+  }
+  const cache = createVideoUploadCache({
+    fetchImpl: async () => {
+      throw new Error('the provider-supplied fetch transport must be used for Files API calls')
+    },
+  })
+  try {
+    const wrapped = wrapModels({
+      streamSimple(model, context, options) {
+        captured = { model, context, options }
+        return 'stream-result'
+      },
+    }, {}, async () => { throw new Error('no audio here') }, f.env, cache)
+    const model = { id: 'gpt-6.3-astra', provider: 'openai', api: 'openai-responses', baseUrl: 'https://api.openai.com/v1' }
+    const context = { messages: [{ role: 'user', content: [{ type: 'text', text: f.handleText }] }] }
+    assert.equal(wrapped.streamSimple(model, context, { apiKey: 'sk-wrapper-test', sessionId: 'session-wrapper', fetch: providerFetch }), 'stream-result')
+    assert.equal(typeof captured.options.onPayload, 'function')
+    assert.match(captured.context.messages[0].content[0].text, /^VIDEO_ATTACHMENT_/)
+    const payload = {
+      input: [{ role: 'user', content: [{ type: 'input_text', text: captured.context.messages[0].content[0].text }] }],
+    }
+    const output = await captured.options.onPayload(payload, model)
+    assert.deepEqual(output.input[0].content[0], { type: 'input_video_reference', execution: 'server', file_id: 'file-wrapper-video' })
+    assert.deepEqual(output.tools, [{ type: 'video_read', execution: 'server' }])
+    assert.equal(fetchCount, 1)
+    assert.equal(cache.list('session-wrapper')[0].fileId, 'file-wrapper-video')
+  } finally {
+    await cache.dispose()
+  }
+})
+
+test('model wrapper resolves pi-ai stored OAuth credentials for the hosted video upload', async () => {
+  const f = await fixture(makeMp4(), 'oauth-clip.mp4')
+  let captured
+  let authCalls = 0
+  let uploads = 0
+  let seenAuthorization
+  const providerFetch = async (url, init) => {
+    if (init.method === 'DELETE') return { ok: true, status: 204 }
+    uploads++
+    seenAuthorization = new Headers(init.headers).get('authorization')
+    assert.match(String(url), /\/v1\/files$/)
+    return { ok: true, status: 200, async json() { return { id: 'file-oauth-video', bytes: sourceBytes, created_at: 1700000000 } } }
+  }
+  const sourceBytes = 128
+  const cache = createVideoUploadCache({
+    fetchImpl: async () => { throw new Error('must use the authenticated transport from pi-ai') },
+  })
+  try {
+    const target = {
+      async applyAuth(model) {
+        authCalls++
+        return {
+          requestModel: { ...model, baseUrl: 'https://api.openai.com/v1' },
+          requestOptions: { apiKey: 'stored-oauth-access-token', headers: { authorization: 'Bearer stored-oauth-access-token' }, fetch: providerFetch },
+        }
+      },
+      streamSimple(_model, _context, options) {
+        captured = { ...options, context: _context }
+        return 'oauth-stream-result'
+      },
+    }
+    const wrapped = wrapModels(target, {}, async () => { throw new Error('no audio here') }, f.env, cache)
+    const model = { id: 'gpt-6.3-astra', provider: 'openai', api: 'openai-responses', baseUrl: 'https://api.openai.com/v1' }
+    const context = { messages: [{ role: 'user', content: [{ type: 'text', text: f.handleText }] }] }
+    assert.equal(wrapped.streamSimple(model, context, { reasoning: 'low', sessionId: 'session-oauth' }), 'oauth-stream-result')
+    const token = captured.context.messages[0].content[0].text
+    assert.match(token, /^VIDEO_ATTACHMENT_/)
+    assert.equal(authCalls, 0, 'credential resolution is lazy until a video payload is actually built')
+    const output = await captured.onPayload({
+      input: [{ role: 'user', content: [{ type: 'input_text', text: token }] }],
+      tools: [{ type: 'function', name: 'code_run' }],
+    }, model)
+    assert.equal(authCalls, 1)
+    assert.equal(uploads, 1)
+    assert.equal(seenAuthorization, 'Bearer stored-oauth-access-token')
+    assert.deepEqual(output.input[0].content[0], { type: 'input_video_reference', execution: 'server', file_id: 'file-oauth-video' })
+    assert.deepEqual(output.tools, [{ type: 'video_read', execution: 'server' }])
+    assert.equal(cache.list('session-oauth')[0].fileId, 'file-oauth-video')
+  } finally {
+    await cache.dispose()
+  }
 })
