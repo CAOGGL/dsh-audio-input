@@ -107,10 +107,16 @@ clear_audio({ "all": true })
 2. 确认 **原生音频输入与精度** 已启用。
 3. 新建会话选择任一兼容且支持音频的模型，直接让 Agent 读取本地音频，或打开 **设置 → 音频精度** 选择档位。
 
-命令行安装（按你的 DSH profile 替换 `<profile>`）：
+当前是 GitHub 源码分发，从仓库直接安装：
 
 ```bash
-dsh plugin --profile <profile> add file:/absolute/path/to/dsh-audio-input
+dsh plugin --profile web add github:CAOGGL/dsh-audio-input
+```
+
+本地开发目录也可安装：
+
+```bash
+dsh plugin --profile web add file:/absolute/path/to/dsh-audio-input
 ```
 
 > Desktop 的 `desktop` profile 由桌面应用管理；如果 CLI 拒绝写入，直接在 DSH 插件页添加本地目录即可。
@@ -188,6 +194,10 @@ node test/large-audio-check.mjs /path/to/recording.wav
 | `test/audio-input.test.mjs` | 协议、编码、预算与清理测试 |
 | `cordis.patch.yml` | DSH bundle patch |
 | `docs/DETAIL.md` | 架构、精度档、预算与清理语义 |
+
+## 收录授权
+
+本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
 
 ## License
 
